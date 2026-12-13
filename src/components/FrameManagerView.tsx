@@ -1,7 +1,6 @@
 "use client";
 
 import { useState, useRef, useMemo } from "react";
-import type { User } from "@supabase/supabase-js";
 import {
   UploadCloud,
   Download,
@@ -15,7 +14,6 @@ import {
   Loader2,
   AlertTriangle,
   Eye,
-  Lock,
 } from "lucide-react";
 import { supabase, type EyewearFrame, type EyewearFrameInsert } from "@/lib/supabase";
 import {
@@ -29,9 +27,7 @@ import {
 interface FrameManagerViewProps {
   frames: EyewearFrame[];
   loading: boolean;
-  user: User | null;
   onRefresh: () => Promise<void>;
-  onRequireAuth: () => void;
 }
 
 interface UploadProgress {
@@ -44,9 +40,7 @@ interface UploadProgress {
 export function FrameManagerView({
   frames,
   loading,
-  user,
   onRefresh,
-  onRequireAuth,
 }: FrameManagerViewProps) {
   const [isDragging, setIsDragging] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<UploadProgress>({
@@ -90,18 +84,8 @@ export function FrameManagerView({
     );
   }, [frames, searchQuery]);
 
-  const requireAuthCheck = () => {
-    if (!user) {
-      onRequireAuth();
-      return false;
-    }
-    return true;
-  };
-
   // 批量压缩并上传图片
   const handleBatchImageUpload = async (fileList: FileList | File[]) => {
-    if (!requireAuthCheck() || !user) return;
-
     const validFiles = Array.from(fileList).filter((file) =>
       ["image/jpeg", "image/png", "image/webp", "image/jpg"].includes(file.type.toLowerCase()) ||
       /\.(jpe?g|png|webp)$/i.test(file.name)
@@ -141,10 +125,10 @@ export function FrameManagerView({
         const index = cursor++;
         const file = validFiles[index];
         try {
-          const publicUrl = await compressAndUploadFrame(file, user.id);
+          const publicUrl = await compressAndUploadFrame(file, "catalog");
           const { model_number, color_code } = parseFrameFilename(file.name);
           inserts.push({
-            user_id: user.id,
+            user_id: null,
             model_number,
             brand: null,
             color_code: color_code || null,
@@ -211,8 +195,6 @@ export function FrameManagerView({
 
   // Excel 上传与批量匹配更新
   const handleExcelUpload = async (file: File) => {
-    if (!requireAuthCheck() || !user) return;
-
     setImportingExcel(true);
     setStatusBanner(null);
     setUnmatchedExcelRows([]);
@@ -295,13 +277,13 @@ export function FrameManagerView({
 
   // 为 Excel 中未匹配的新型号创建默认占位图记录
   const handleCreateUnmatchedRecords = async () => {
-    if (!requireAuthCheck() || !user || unmatchedExcelRows.length === 0) return;
+    if (unmatchedExcelRows.length === 0) return;
 
     setImportingExcel(true);
     try {
       const maxSort = frames.reduce((m, item) => Math.max(m, item.sort_order ?? 0), 0);
       const inserts: EyewearFrameInsert[] = unmatchedExcelRows.map((row, idx) => ({
-        user_id: user.id,
+        user_id: null,
         model_number: row.model_number,
         brand: row.brand,
         color_code: row.color_code,
@@ -365,7 +347,6 @@ export function FrameManagerView({
   const handleSaveRow = async (frame: EyewearFrame) => {
     const draft = draftEdits[frame.id];
     if (!draft || Object.keys(draft).length === 0) return;
-    if (!requireAuthCheck()) return;
 
     setSavingIds((prev) => new Set(prev).add(frame.id));
     try {
@@ -408,11 +389,11 @@ export function FrameManagerView({
   // 替换单行图片
   const handleReplaceImage = async (file: File) => {
     const targetId = replaceTargetIdRef.current;
-    if (!targetId || !requireAuthCheck() || !user) return;
+    if (!targetId) return;
 
     setReplacingImageId(targetId);
     try {
-      const newUrl = await compressAndUploadFrame(file, user.id);
+      const newUrl = await compressAndUploadFrame(file, "catalog");
       const { error } = await supabase
         .from("eyewear_frames")
         .update({ image_url: newUrl })
@@ -437,7 +418,7 @@ export function FrameManagerView({
 
   // 批量删除
   const handleBatchDelete = async () => {
-    if (selectedIds.size === 0 || !requireAuthCheck()) return;
+    if (selectedIds.size === 0) return;
     if (!window.confirm(`确定要删除选中的 ${selectedIds.size} 条眼镜架记录吗？此操作不可撤销。`)) {
       return;
     }
@@ -494,25 +475,6 @@ export function FrameManagerView({
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
-      {/* 访客只读提示 */}
-      {!user && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 text-sm text-amber-900">
-          <div className="flex items-center gap-2">
-            <Lock className="h-4 w-4 text-amber-600 shrink-0" />
-            <span>
-              当前处于<strong>访客浏览模式</strong>，您可以查看所有产品库与 PDF 画册预览；如需上传图片、编辑参数或导入 Excel，请先登录管理模式。
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={onRequireAuth}
-            className="rounded-lg bg-amber-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-800 transition-colors cursor-pointer"
-          >
-            立即登录
-          </button>
-        </div>
-      )}
-
       {/* 状态提示 */}
       {statusBanner && (
         <div
@@ -587,9 +549,7 @@ export function FrameManagerView({
           }}
           onClick={() => {
             if (!uploadProgress.active) {
-              if (requireAuthCheck()) {
-                fileInputRef.current?.click();
-              }
+              fileInputRef.current?.click();
             }
           }}
           className={`lg:col-span-2 relative flex flex-col items-center justify-center rounded-2xl border-2 border-dashed p-8 text-center transition-all cursor-pointer ${
@@ -688,11 +648,7 @@ export function FrameManagerView({
             <button
               type="button"
               disabled={importingExcel}
-              onClick={() => {
-                if (requireAuthCheck()) {
-                  excelInputRef.current?.click();
-                }
-              }}
+              onClick={() => excelInputRef.current?.click()}
               className="w-full flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-60 transition-colors cursor-pointer"
             >
               {importingExcel ? (
@@ -842,10 +798,8 @@ export function FrameManagerView({
                             type="button"
                             title="替换图片"
                             onClick={() => {
-                              if (requireAuthCheck()) {
-                                replaceTargetIdRef.current = frame.id;
-                                replaceImageInputRef.current?.click();
-                              }
+                              replaceTargetIdRef.current = frame.id;
+                              replaceImageInputRef.current?.click();
                             }}
                             className="absolute bottom-0.5 right-0.5 rounded bg-slate-900/75 p-1 text-white opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
                           >
@@ -1107,11 +1061,9 @@ export function FrameManagerView({
               <button
                 type="button"
                 onClick={() => {
-                  if (requireAuthCheck()) {
-                    replaceTargetIdRef.current = previewFrame.id;
-                    setPreviewFrame(null);
-                    replaceImageInputRef.current?.click();
-                  }
+                  replaceTargetIdRef.current = previewFrame.id;
+                  setPreviewFrame(null);
+                  replaceImageInputRef.current?.click();
                 }}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer"
               >
