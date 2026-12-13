@@ -14,6 +14,8 @@ import {
   Loader2,
   AlertTriangle,
   Eye,
+  ScanLine,
+  Scissors,
 } from "lucide-react";
 import { supabase, type EyewearFrame, type EyewearFrameInsert } from "@/lib/supabase";
 import {
@@ -23,6 +25,7 @@ import {
   parseExcelFile,
   type ExcelFrameRow,
 } from "@/lib/eyewear-utils";
+import { processOfficialScreenshot } from "@/lib/screenshot-importer";
 
 interface FrameManagerViewProps {
   frames: EyewearFrame[];
@@ -67,7 +70,11 @@ export function FrameManagerView({
   const [previewFrame, setPreviewFrame] = useState<EyewearFrame | null>(null);
   const [replacingImageId, setReplacingImageId] = useState<string | null>(null);
 
+  const [screenshotImporting, setScreenshotImporting] = useState(false);
+  const [screenshotStatus, setScreenshotStatus] = useState<string>("");
+
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const screenshotInputRef = useRef<HTMLInputElement>(null);
   const excelInputRef = useRef<HTMLInputElement>(null);
   const replaceImageInputRef = useRef<HTMLInputElement>(null);
   const replaceTargetIdRef = useRef<string | null>(null);
@@ -189,6 +196,103 @@ export function FrameManagerView({
         text: `批量处理完成：成功上传 ${inserts.length} 张图片${
           failed > 0 ? `，失败 ${failed} 张` : ""
         }。`,
+      });
+    }
+  };
+
+  // 官网详情截图智能导入（自动裁剪左半图 + OCR 识别右半参数与日元换算）
+  const handleScreenshotImport = async (fileList: FileList | File[]) => {
+    const validFiles = Array.from(fileList).filter(
+      (file) =>
+        ["image/jpeg", "image/png", "image/webp", "image/jpg"].includes(
+          file.type.toLowerCase()
+        ) || /\.(jpe?g|png|webp)$/i.test(file.name)
+    );
+
+    if (validFiles.length === 0) {
+      setStatusBanner({
+        type: "error",
+        text: "请选择 PNG / JPG / WebP 格式的官网详情截图。",
+      });
+      return;
+    }
+
+    setScreenshotImporting(true);
+    setStatusBanner(null);
+
+    const maxSortOrder = frames.reduce(
+      (max, item) => Math.max(max, item.sort_order ?? 0),
+      0
+    );
+
+    const inserts: EyewearFrameInsert[] = [];
+    const summaries: string[] = [];
+    let failed = 0;
+
+    for (let i = 0; i < validFiles.length; i++) {
+      const file = validFiles[i];
+      try {
+        const extracted = await processOfficialScreenshot(file, (msg) => {
+          setScreenshotStatus(`(${i + 1}/${validFiles.length}) ${msg}`);
+        });
+
+        inserts.push({
+          user_id: null,
+          model_number: extracted.model_number,
+          brand: extracted.brand,
+          color_code: extracted.color_code,
+          color_name: extracted.color_name,
+          lens_width: extracted.lens_width,
+          bridge_width: extracted.bridge_width,
+          temple_length: extracted.temple_length,
+          material: extracted.material,
+          wholesale_price: null,
+          retail_price: extracted.retail_price,
+          image_url: extracted.image_url,
+          sort_order: maxSortOrder + i + 1,
+        });
+
+        const dimText =
+          extracted.lens_width && extracted.bridge_width && extracted.temple_length
+            ? `${extracted.lens_width}□${extracted.bridge_width}-${extracted.temple_length}`
+            : "尺寸待补充";
+        const priceText =
+          extracted.retail_price !== null ? `¥${extracted.retail_price}` : "价格待补充";
+        summaries.push(`${extracted.model_number}（${dimText}，零售价 ${priceText}）`);
+      } catch (err) {
+        console.error("Screenshot import failed:", file.name, err);
+        failed++;
+      }
+    }
+
+    if (inserts.length > 0) {
+      const { error } = await supabase.from("eyewear_frames").insert(inserts);
+      if (error) {
+        setStatusBanner({
+          type: "error",
+          text: `截图已裁剪上传，但写入数据库失败：${error.message}`,
+        });
+        setScreenshotImporting(false);
+        setScreenshotStatus("");
+        return;
+      }
+    }
+
+    await onRefresh();
+    setScreenshotImporting(false);
+    setScreenshotStatus("");
+
+    if (inserts.length > 0) {
+      setStatusBanner({
+        type: failed > 0 ? "info" : "success",
+        text: `官网截图智能导入成功（${inserts.length} 款）：${summaries.join("；")}。已自动裁剪隐藏右侧文字与日元原价${
+          failed > 0 ? `；另有 ${failed} 张处理失败` : ""
+        }。`,
+      });
+    } else {
+      setStatusBanner({
+        type: "error",
+        text: "官网截图导入失败，请确认图片格式或网络状态后重试。",
       });
     }
   };
@@ -531,82 +635,140 @@ export function FrameManagerView({
         </div>
       )}
 
-      {/* 顶部功能区：批量拖拽上传 + Excel 工具栏 */}
+      {/* 顶部功能区：批量拖拽上传 + 官网截图智能导入 + Excel 工具栏 */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* 大面积批量拖拽上传区 */}
-        <div
-          onDragOver={(e) => {
-            e.preventDefault();
-            setIsDragging(true);
-          }}
-          onDragLeave={() => setIsDragging(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setIsDragging(false);
-            if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-              handleBatchImageUpload(e.dataTransfer.files);
-            }
-          }}
-          onClick={() => {
-            if (!uploadProgress.active) {
-              fileInputRef.current?.click();
-            }
-          }}
-          className={`lg:col-span-2 relative flex flex-col items-center justify-center rounded-2xl border-2 border-dashed p-8 text-center transition-all cursor-pointer ${
-            isDragging
-              ? "border-slate-900 bg-slate-100/90 scale-[1.005]"
-              : "border-slate-300 bg-white hover:border-slate-400 hover:bg-slate-50/70"
-          }`}
-        >
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            accept="image/jpeg,image/png,image/webp"
-            className="hidden"
-            onChange={(e) => {
-              if (e.target.files && e.target.files.length > 0) {
-                handleBatchImageUpload(e.target.files);
-                e.target.value = "";
+        {/* 左侧：普通批量拖拽上传 + 官网详情截图智能导入 */}
+        <div className="lg:col-span-2 grid grid-cols-1 md:grid-cols-2 gap-6">
+          {/* 大面积批量拖拽上传区 */}
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragging(true);
+            }}
+            onDragLeave={() => setIsDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setIsDragging(false);
+              if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                handleBatchImageUpload(e.dataTransfer.files);
               }
             }}
-          />
+            onClick={() => {
+              if (!uploadProgress.active) {
+                fileInputRef.current?.click();
+              }
+            }}
+            className={`relative flex flex-col items-center justify-center rounded-2xl border-2 border-dashed p-6 text-center transition-all cursor-pointer ${
+              isDragging
+                ? "border-slate-900 bg-slate-100/90 scale-[1.005]"
+                : "border-slate-300 bg-white hover:border-slate-400 hover:bg-slate-50/70"
+            }`}
+          >
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept="image/jpeg,image/png,image/webp"
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files && e.target.files.length > 0) {
+                  handleBatchImageUpload(e.target.files);
+                  e.target.value = "";
+                }
+              }}
+            />
 
-          <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-slate-900 text-white shadow-sm mb-4">
-            <UploadCloud className="h-7 w-7" />
-          </div>
-          <h3 className="text-base font-semibold text-slate-900">
-            批量拖拽或点击上传眼镜架图片（支持一次选择数百张）
-          </h3>
-          <p className="mt-1.5 text-xs text-slate-500 max-w-xl leading-relaxed">
-            支持 JPG / PNG / WebP，浏览器端自动压缩至 1200px / 0.25MB 以内。智能解析文件名：例如{" "}
-            <code className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-slate-700">
-              TF5001-C1.jpg
-            </code>{" "}
-            自动识别为型号 <strong className="text-slate-700">TF5001</strong> + 色号{" "}
-            <strong className="text-slate-700">C1</strong>。
-          </p>
-
-          {uploadProgress.active && (
-            <div
-              className="mt-5 w-full max-w-md space-y-2"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="flex items-center justify-between text-xs font-medium text-slate-700">
-                <span className="flex items-center gap-1.5">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  正在压缩并上传：{uploadProgress.completed} / {uploadProgress.total} 张...
-                </span>
-                <span>{progressPercent}%</span>
-              </div>
-              <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
-                <div
-                  className="h-full bg-slate-900 transition-all duration-200"
-                  style={{ width: `${progressPercent}%` }}
-                />
-              </div>
+            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-900 text-white shadow-sm mb-3">
+              <UploadCloud className="h-6 w-6" />
             </div>
-          )}
+            <h3 className="text-sm font-semibold text-slate-900">
+              批量拖拽上传眼镜架白底图
+            </h3>
+            <p className="mt-1.5 text-xs text-slate-500 leading-relaxed">
+              支持一次选数百张 JPG/PNG/WebP，自动压缩至 0.25MB 以内。文件名如{" "}
+              <code className="rounded bg-slate-100 px-1 py-0.5 font-mono text-slate-700">
+                TF5001-C1.jpg
+              </code>{" "}
+              自动解析型号与色号。
+            </p>
+
+            {uploadProgress.active && (
+              <div
+                className="mt-4 w-full space-y-1.5"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center justify-between text-xs font-medium text-slate-700">
+                  <span className="flex items-center gap-1.5">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    正在压缩并上传：{uploadProgress.completed} / {uploadProgress.total} 张...
+                  </span>
+                  <span>{progressPercent}%</span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                  <div
+                    className="h-full bg-slate-900 transition-all duration-200"
+                    style={{ width: `${progressPercent}%` }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 官网详情截图智能导入区 */}
+          <div
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={(e) => {
+              e.preventDefault();
+              if (!screenshotImporting && e.dataTransfer.files?.length > 0) {
+                handleScreenshotImport(e.dataTransfer.files);
+              }
+            }}
+            onClick={() => {
+              if (!screenshotImporting) {
+                screenshotInputRef.current?.click();
+              }
+            }}
+            className="relative flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-indigo-300 bg-indigo-50/40 hover:bg-indigo-50/80 hover:border-indigo-400 p-6 text-center transition-all cursor-pointer"
+          >
+            <input
+              ref={screenshotInputRef}
+              type="file"
+              multiple
+              accept="image/jpeg,image/png,image/webp"
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files && e.target.files.length > 0) {
+                  handleScreenshotImport(e.target.files);
+                  e.target.value = "";
+                }
+              }}
+            />
+
+            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-600 text-white shadow-sm mb-3">
+              <ScanLine className="h-6 w-6" />
+            </div>
+            <div className="inline-flex items-center gap-1 rounded-full bg-indigo-100 px-2.5 py-0.5 text-[10px] font-semibold text-indigo-700 mb-1.5">
+              <Scissors className="h-3 w-3" />
+              自动裁图 + 日元换算人民币
+            </div>
+            <h3 className="text-sm font-semibold text-slate-900">
+              官网详情截图智能导入
+            </h3>
+            <p className="mt-1.5 text-xs text-slate-500 leading-relaxed">
+              上传「左图 + 右侧日文参数」网页截图：自动裁剪左侧纯净产品图（去除底部缩略图与右侧日元原价），识别型号、尺寸、颜色并按{" "}
+              <code className="font-mono text-indigo-700">×0.06</code> 取整换算人民币零售价。
+            </p>
+
+            {screenshotImporting && (
+              <div
+                className="mt-4 w-full rounded-lg bg-white/90 border border-indigo-200 px-3 py-2 text-xs font-medium text-indigo-700 flex items-center justify-center gap-2"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                <span className="truncate">{screenshotStatus || "正在智能处理截图..."}</span>
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Excel 批量导入与模板下载卡片 */}
