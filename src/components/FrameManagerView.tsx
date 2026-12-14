@@ -16,6 +16,7 @@ import {
   Eye,
   ScanLine,
   Scissors,
+  FileUp,
 } from "lucide-react";
 import { supabase, type EyewearFrame, type EyewearFrameInsert } from "@/lib/supabase";
 import {
@@ -32,6 +33,11 @@ import {
   loadImageFromUrl,
   canvasToFile,
 } from "@/lib/screenshot-importer";
+import {
+  parseCatalogPdf,
+  uploadPdfFrameImage,
+  type ParsedPdfFrameItem,
+} from "@/lib/pdf-importer";
 
 interface FrameManagerViewProps {
   frames: EyewearFrame[];
@@ -88,8 +94,14 @@ export function FrameManagerView({
   const [trimLoading, setTrimLoading] = useState(false);
   const [trimSaving, setTrimSaving] = useState(false);
 
+  const [pdfParsing, setPdfParsing] = useState(false);
+  const [pdfParseStatus, setPdfParseStatus] = useState("");
+  const [pdfPreviewItems, setPdfPreviewItems] = useState<ParsedPdfFrameItem[]>([]);
+  const [pdfImporting, setPdfImporting] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const screenshotInputRef = useRef<HTMLInputElement>(null);
+  const pdfInputRef = useRef<HTMLInputElement>(null);
   const excelInputRef = useRef<HTMLInputElement>(null);
   const replaceImageInputRef = useRef<HTMLInputElement>(null);
   const replaceTargetIdRef = useRef<string | null>(null);
@@ -629,6 +641,111 @@ export function FrameManagerView({
     }
   };
 
+  // 导入旧版 PDF 画册：解析并弹出确认列表
+  const handlePdfSelect = async (file: File) => {
+    setPdfParsing(true);
+    setPdfParseStatus("正在读取 PDF 文件...");
+    setStatusBanner(null);
+    try {
+      const items = await parseCatalogPdf(file, (msg) => setPdfParseStatus(msg));
+      if (items.length === 0) {
+        setStatusBanner({
+          type: "info",
+          text: "未在 PDF 中检测到可提取的眼镜产品图片，请确认上传的是本系统导出的清晰 PDF 画册。",
+        });
+      } else {
+        setPdfPreviewItems(items);
+      }
+    } catch (err) {
+      setStatusBanner({
+        type: "error",
+        text: err instanceof Error ? `PDF 解析失败：${err.message}` : "PDF 解析失败。",
+      });
+    } finally {
+      setPdfParsing(false);
+      setPdfParseStatus("");
+    }
+  };
+
+  const closePdfModal = () => {
+    pdfPreviewItems.forEach((item) => URL.revokeObjectURL(item.previewUrl));
+    setPdfPreviewItems([]);
+  };
+
+  const updatePdfPreviewItem = (
+    tempId: string,
+    patch: Partial<ParsedPdfFrameItem>
+  ) => {
+    setPdfPreviewItems((prev) =>
+      prev.map((item) => (item.tempId === tempId ? { ...item, ...patch } : item))
+    );
+  };
+
+  const handleConfirmPdfImport = async () => {
+    const selectedItems = pdfPreviewItems.filter((item) => item.selected);
+    if (selectedItems.length === 0) return;
+
+    setPdfImporting(true);
+    try {
+      const maxSortOrder = frames.reduce(
+        (max, item) => Math.max(max, item.sort_order ?? 0),
+        0
+      );
+
+      const inserts: EyewearFrameInsert[] = new Array(selectedItems.length);
+      let cursor = 0;
+      const CONCURRENCY = 4;
+
+      const worker = async () => {
+        while (cursor < selectedItems.length) {
+          const idx = cursor++;
+          const item = selectedItems[idx];
+          const imageUrl = await uploadPdfFrameImage(item.imageFile);
+          inserts[idx] = {
+            user_id: null,
+            model_number: item.model_number.trim() || `PDF-${idx + 1}`,
+            brand: item.brand,
+            color_code: item.color_code,
+            color_name: item.color_name,
+            lens_width: item.lens_width,
+            bridge_width: item.bridge_width,
+            temple_length: item.temple_length,
+            material: item.material,
+            wholesale_price: item.wholesale_price,
+            retail_price: item.retail_price,
+            image_url: imageUrl,
+            sort_order: maxSortOrder + idx + 1,
+          };
+        }
+      };
+
+      await Promise.all(
+        Array.from({ length: Math.min(CONCURRENCY, selectedItems.length) }, () => worker())
+      );
+
+      const CHUNK_SIZE = 50;
+      for (let i = 0; i < inserts.length; i += CHUNK_SIZE) {
+        const chunk = inserts.slice(i, i + CHUNK_SIZE);
+        const { error } = await supabase.from("eyewear_frames").insert(chunk);
+        if (error) throw error;
+      }
+
+      closePdfModal();
+      await onRefresh();
+      setStatusBanner({
+        type: "success",
+        text: `已成功从旧版 PDF 画册追加导入 ${inserts.length} 款眼镜架，原有新品已完整保留。`,
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: "error",
+        text: err instanceof Error ? `PDF 追加导入失败：${err.message}` : "PDF 追加导入失败。",
+      });
+    } finally {
+      setPdfImporting(false);
+    }
+  };
+
   // 批量删除
   const handleBatchDelete = async () => {
     if (selectedIds.size === 0) return;
@@ -928,6 +1045,34 @@ export function FrameManagerView({
                 <FileSpreadsheet className="h-4 w-4" />
               )}
               上传 Excel 批量更新参数
+            </button>
+
+            <input
+              ref={pdfInputRef}
+              type="file"
+              accept=".pdf,application/pdf"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) {
+                  handlePdfSelect(file);
+                  e.target.value = "";
+                }
+              }}
+            />
+
+            <button
+              type="button"
+              disabled={pdfParsing}
+              onClick={() => pdfInputRef.current?.click()}
+              className="w-full flex items-center justify-center gap-2 rounded-xl border border-slate-900 bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-60 transition-colors cursor-pointer"
+            >
+              {pdfParsing ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <FileUp className="h-4 w-4" />
+              )}
+              {pdfParsing ? pdfParseStatus || "正在解析 PDF..." : "导入旧 PDF 画册"}
             </button>
           </div>
         </div>
@@ -1478,6 +1623,229 @@ export function FrameManagerView({
                 >
                   {trimSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                   保存修边后图片
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* PDF 画册导入预览确认弹窗 */}
+      {pdfPreviewItems.length > 0 && (
+        <div
+          className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4"
+          onClick={closePdfModal}
+        >
+          <div
+            className="w-full max-w-5xl max-h-[88vh] flex flex-col rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 bg-slate-50/80">
+              <div>
+                <h4 className="font-semibold text-slate-900 text-base">
+                  旧版 PDF 画册解析预览（共提取 {pdfPreviewItems.length} 款）
+                </h4>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  请核对识别出的型号、尺寸、颜色与价格，支持取消勾选不需要的款式或直接修改识别误差，确认后将追加到当前产品列表末尾。
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closePdfModal}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-200/60 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500 font-medium bg-slate-50">
+                    <th className="py-2.5 px-2 w-10">
+                      <input
+                        type="checkbox"
+                        checked={pdfPreviewItems.every((i) => i.selected)}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setPdfPreviewItems((prev) =>
+                            prev.map((item) => ({ ...item, selected: checked }))
+                          );
+                        }}
+                        className="h-4 w-4 rounded accent-slate-900 cursor-pointer"
+                      />
+                    </th>
+                    <th className="py-2.5 px-2 w-20">图片</th>
+                    <th className="py-2.5 px-2">型号</th>
+                    <th className="py-2.5 px-2 w-20">色号</th>
+                    <th className="py-2.5 px-2">颜色</th>
+                    <th className="py-2.5 px-2">尺寸 (镜框□鼻梁-镜腿)</th>
+                    <th className="py-2.5 px-2 w-24">材质</th>
+                    <th className="py-2.5 px-2 w-20">批发价</th>
+                    <th className="py-2.5 px-2 w-20">零售价</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {pdfPreviewItems.map((item) => (
+                    <tr
+                      key={item.tempId}
+                      className={item.selected ? "bg-white" : "bg-slate-50/70 opacity-50"}
+                    >
+                      <td className="py-2 px-2">
+                        <input
+                          type="checkbox"
+                          checked={item.selected}
+                          onChange={(e) =>
+                            updatePdfPreviewItem(item.tempId, { selected: e.target.checked })
+                          }
+                          className="h-4 w-4 rounded accent-slate-900 cursor-pointer"
+                        />
+                      </td>
+                      <td className="py-2 px-2">
+                        <div className="h-12 w-16 rounded border border-slate-200 bg-white flex items-center justify-center overflow-hidden">
+                          <img
+                            src={item.previewUrl}
+                            alt={item.model_number}
+                            className="max-h-full max-w-full object-contain p-0.5"
+                          />
+                        </div>
+                      </td>
+                      <td className="py-2 px-2">
+                        <input
+                          type="text"
+                          value={item.model_number}
+                          onChange={(e) =>
+                            updatePdfPreviewItem(item.tempId, { model_number: e.target.value })
+                          }
+                          className="w-24 rounded border border-slate-200 px-2 py-1 font-medium text-slate-900"
+                        />
+                      </td>
+                      <td className="py-2 px-2">
+                        <input
+                          type="text"
+                          value={item.color_code ?? ""}
+                          onChange={(e) =>
+                            updatePdfPreviewItem(item.tempId, {
+                              color_code: e.target.value || null,
+                            })
+                          }
+                          className="w-16 rounded border border-slate-200 px-1.5 py-1 font-mono"
+                        />
+                      </td>
+                      <td className="py-2 px-2">
+                        <input
+                          type="text"
+                          value={item.color_name ?? ""}
+                          onChange={(e) =>
+                            updatePdfPreviewItem(item.tempId, {
+                              color_name: e.target.value || null,
+                            })
+                          }
+                          className="w-28 rounded border border-slate-200 px-2 py-1"
+                        />
+                      </td>
+                      <td className="py-2 px-2">
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            value={item.lens_width ?? ""}
+                            onChange={(e) =>
+                              updatePdfPreviewItem(item.tempId, {
+                                lens_width: e.target.value === "" ? null : Number(e.target.value),
+                              })
+                            }
+                            className="w-11 rounded border border-slate-200 px-1 py-1 text-center font-mono"
+                          />
+                          <span className="text-slate-400">□</span>
+                          <input
+                            type="number"
+                            value={item.bridge_width ?? ""}
+                            onChange={(e) =>
+                              updatePdfPreviewItem(item.tempId, {
+                                bridge_width: e.target.value === "" ? null : Number(e.target.value),
+                              })
+                            }
+                            className="w-10 rounded border border-slate-200 px-1 py-1 text-center font-mono"
+                          />
+                          <span className="text-slate-400">-</span>
+                          <input
+                            type="number"
+                            value={item.temple_length ?? ""}
+                            onChange={(e) =>
+                              updatePdfPreviewItem(item.tempId, {
+                                temple_length: e.target.value === "" ? null : Number(e.target.value),
+                              })
+                            }
+                            className="w-12 rounded border border-slate-200 px-1 py-1 text-center font-mono"
+                          />
+                        </div>
+                      </td>
+                      <td className="py-2 px-2">
+                        <input
+                          type="text"
+                          value={item.material ?? ""}
+                          onChange={(e) =>
+                            updatePdfPreviewItem(item.tempId, {
+                              material: e.target.value || null,
+                            })
+                          }
+                          className="w-24 rounded border border-slate-200 px-2 py-1"
+                        />
+                      </td>
+                      <td className="py-2 px-2">
+                        <input
+                          type="number"
+                          value={item.wholesale_price ?? ""}
+                          onChange={(e) =>
+                            updatePdfPreviewItem(item.tempId, {
+                              wholesale_price:
+                                e.target.value === "" ? null : Number(e.target.value),
+                            })
+                          }
+                          className="w-18 rounded border border-slate-200 px-1.5 py-1 font-mono"
+                        />
+                      </td>
+                      <td className="py-2 px-2">
+                        <input
+                          type="number"
+                          value={item.retail_price ?? ""}
+                          onChange={(e) =>
+                            updatePdfPreviewItem(item.tempId, {
+                              retail_price: e.target.value === "" ? null : Number(e.target.value),
+                            })
+                          }
+                          className="w-18 rounded border border-slate-200 px-1.5 py-1 font-mono"
+                        />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="flex items-center justify-between px-6 py-4 border-t border-slate-200 bg-slate-50/80">
+              <span className="text-xs text-slate-600">
+                已勾选{" "}
+                <strong>{pdfPreviewItems.filter((i) => i.selected).length}</strong> /{" "}
+                {pdfPreviewItems.length} 款
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={closePdfModal}
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    pdfImporting || pdfPreviewItems.filter((i) => i.selected).length === 0
+                  }
+                  onClick={handleConfirmPdfImport}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                >
+                  {pdfImporting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  确认追加导入 ({pdfPreviewItems.filter((i) => i.selected).length} 款)
                 </button>
               </div>
             </div>
