@@ -27,38 +27,184 @@ interface TextBlock {
   height: number;
 }
 
-interface ImageBox {
+interface CandidateBox {
   x: number;
   y: number;
   width: number;
   height: number;
-  blob: Blob;
+  isEyewear: boolean;
+  blob?: Blob;
 }
 
 /**
- * 清理图片四周多余纯白留白，保留均匀白边
+ * 检测图像块是否真的是“眼镜架照片”（过滤纯文字标签框、浅灰价格胶囊、卡片边框）
  */
-function trimAndPadCanvas(sourceCanvas: HTMLCanvasElement): HTMLCanvasElement {
+function detectIfEyewearPhoto(
+  canvas: HTMLCanvasElement,
+  boxTexts: TextBlock[],
+  boxAreaPdf: number
+): boolean {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return false;
+
+  const { width, height } = canvas;
+  // 眼镜产品图通常高度不会极扁，且横向比例合理
+  if (width < 60 || height < 35) return false;
+  if (width / height > 5.5 || width / height < 0.85) return false;
+
+  // 1. 计算文字面积占比：纯文字卡片（如只有 55□17-145 / 建议零售价 / XL1830）文字覆盖率极高
+  const textArea = boxTexts.reduce(
+    (sum, t) => sum + Math.max(t.width, t.str.length * 6) * Math.max(t.height, 12),
+    0
+  );
+  // 如果包含“建议零售价”或大字号型号且文字占比过高，直接判定为文字标签块
+  const joinedStr = boxTexts.map((t) => t.str).join(" ");
+  if (
+    boxTexts.length >= 2 &&
+    textArea / Math.max(boxAreaPdf, 1) > 0.22 &&
+    (/建议零售价|批发价|零售价|\d{2}\s*[-□口]\s*\d{2}/.test(joinedStr) || boxTexts.length >= 3)
+  ) {
+    return false;
+  }
+
+  // 2. 像素特征检测：统计中部核心区域（避开四周卡片灰边框）的实质深色像素密度与连通性
+  const imgData = ctx.getImageData(0, 0, width, height).data;
+  const padX = Math.floor(width * 0.08);
+  const padY = Math.floor(height * 0.1);
+  const innerW = width - padX * 2;
+  const innerH = height - padY * 2;
+  if (innerW <= 10 || innerH <= 10) return false;
+
+  let richDarkPixels = 0; // 镜架实体深色/彩色像素（排除浅灰胶囊底色 #f3f4f6 等）
+  let lightGrayBgPixels = 0; // 浅灰背景像素（如价格胶囊背景）
+  let totalSampled = 0;
+
+  // 按网格采样判断分布是否像横跨左右的眼镜架
+  const colsWithFrame = new Uint8Array(20);
+
+  for (let y = padY; y < height - padY; y += 2) {
+    for (let x = padX; x < width - padX; x += 2) {
+      totalSampled++;
+      const idx = (y * width + x) * 4;
+      const r = imgData[idx];
+      const g = imgData[idx + 1];
+      const b = imgData[idx + 2];
+
+      const maxC = Math.max(r, g, b);
+      const minC = Math.min(r, g, b);
+      const saturation = maxC - minC;
+      const brightness = (r + g + b) / 3;
+
+      // 浅灰胶囊底色特征：亮度在 225~248 之间且几乎无色彩饱和度
+      if (brightness >= 222 && brightness <= 249 && saturation < 10) {
+        lightGrayBgPixels++;
+      }
+
+      // 眼镜架实体像素：足够深（亮度 < 185）或具有明显金属/板材色泽（饱和度 > 18 且亮度 < 225）
+      if (brightness < 185 || (saturation > 18 && brightness < 225)) {
+        richDarkPixels++;
+        const bucket = Math.min(19, Math.floor(((x - padX) / innerW) * 20));
+        colsWithFrame[bucket] = 1;
+      }
+    }
+  }
+
+  const darkRatio = richDarkPixels / Math.max(totalSampled, 1);
+  const lightGrayRatio = lightGrayBgPixels / Math.max(totalSampled, 1);
+  const horizontalSpanCount = colsWithFrame.reduce((a, b) => a + b, 0);
+
+  // 如果浅灰胶囊底色占比较高，且深色实体像素极少（只有几行小字），说明是价格/型号文字框
+  if (lightGrayRatio > 0.12 && darkRatio < 0.045) {
+    return false;
+  }
+
+  // 真正的眼镜架照片：深色/彩色像素占比通常在 2.5% ~ 45% 之间，且横向跨越至少 45% 的宽度（>= 9 个分桶）
+  if (darkRatio < 0.022 || darkRatio > 0.65) {
+    return false;
+  }
+  if (horizontalSpanCount < 9) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * 清理旧截图残留（右侧半截文字/色点 + 底部小缩略图）并保留均匀白边
+ */
+function cleanAndTrimEyewearCanvas(sourceCanvas: HTMLCanvasElement): HTMLCanvasElement {
   const ctx = sourceCanvas.getContext("2d");
   if (!ctx) return sourceCanvas;
 
   const { width, height } = sourceCanvas;
   const imgData = ctx.getImageData(0, 0, width, height).data;
 
-  let minX = width;
-  let minY = height;
+  // 1. 检查右侧 55%~92% 区域是否存在纯白垂直分割走廊（应对旧画册里未切干净的右半截文字）
+  let effectiveRight = width;
+  const scanStartX = Math.floor(width * 0.58);
+  const scanEndX = Math.floor(width * 0.92);
+  let whiteStreak = 0;
+
+  for (let x = scanStartX; x < scanEndX; x++) {
+    let nonWhite = 0;
+    for (let y = Math.floor(height * 0.08); y < Math.floor(height * 0.85); y += 2) {
+      const idx = (y * width + x) * 4;
+      if (imgData[idx] < 240 || imgData[idx + 1] < 240 || imgData[idx + 2] < 240) {
+        nonWhite++;
+      }
+    }
+    if (nonWhite === 0) {
+      whiteStreak++;
+      // 发现连续纯白走廊且右边还有残余像素，直接从此处截断
+      if (whiteStreak >= Math.max(8, Math.floor(width * 0.03))) {
+        effectiveRight = x;
+        break;
+      }
+    } else {
+      whiteStreak = 0;
+    }
+  }
+
+  // 2. 检查底部 65%~95% 是否存在纯白水平走廊（切掉底部残留的小缩略图方框）
+  let effectiveBottom = height;
+  const scanStartY = Math.floor(height * 0.62);
+  const scanEndY = Math.floor(height * 0.94);
+  let hWhiteStreak = 0;
+
+  for (let y = scanStartY; y < scanEndY; y++) {
+    let nonWhite = 0;
+    for (let x = Math.floor(width * 0.05); x < effectiveRight - Math.floor(width * 0.05); x += 2) {
+      const idx = (y * width + x) * 4;
+      if (imgData[idx] < 240 || imgData[idx + 1] < 240 || imgData[idx + 2] < 240) {
+        nonWhite++;
+      }
+    }
+    if (nonWhite === 0) {
+      hWhiteStreak++;
+      if (hWhiteStreak >= Math.max(6, Math.floor(height * 0.025))) {
+        effectiveBottom = y;
+        break;
+      }
+    } else {
+      hWhiteStreak = 0;
+    }
+  }
+
+  // 3. 在有效区域内寻找紧凑外接框并居中加 6% 纯白留白
+  let minX = effectiveRight;
+  let minY = effectiveBottom;
   let maxX = 0;
   let maxY = 0;
   let hasContent = false;
 
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
+  for (let y = 0; y < effectiveBottom; y++) {
+    for (let x = 0; x < effectiveRight; x++) {
       const idx = (y * width + x) * 4;
       const r = imgData[idx];
       const g = imgData[idx + 1];
       const b = imgData[idx + 2];
       const a = imgData[idx + 3];
-      if (a > 20 && (r < 245 || g < 245 || b < 245)) {
+      if (a > 20 && (r < 242 || g < 242 || b < 242)) {
         if (x < minX) minX = x;
         if (x > maxX) maxX = x;
         if (y < minY) minY = y;
@@ -135,7 +281,7 @@ function extractMetadataFromTexts(texts: string[]): {
 } {
   const joined = texts.join("  ");
 
-  // 1. 提取并拆分尺寸为数字 (如 54-16-145 或 52□18-140)
+  // 1. 提取并拆分尺寸为数字 (如 54-16-145 或 55□17-145)
   let lens_width: number | null = null;
   let bridge_width: number | null = null;
   let temple_length: number | null = null;
@@ -155,7 +301,7 @@ function extractMetadataFromTexts(texts: string[]): {
     wholesale_price = Math.round(parseFloat(wholesaleMatch[1].replace(/,/g, "")));
   }
 
-  const retailMatch = joined.match(/(?:零售|标价|指导|RMB|￥|¥)[价：:\s]*[¥￥]?\s*([0-9,]+(?:\.\d+)?)/i);
+  const retailMatch = joined.match(/(?:建议零售|零售|标价|指导|RMB|￥|¥)[价：:\s]*[¥￥]?\s*([0-9,]+(?:\.\d+)?)/i);
   if (retailMatch) {
     retail_price = Math.round(parseFloat(retailMatch[1].replace(/,/g, "")));
   } else {
@@ -224,13 +370,13 @@ function extractMetadataFromTexts(texts: string[]): {
 }
 
 /**
- * 高清页面渲染 + 视觉网格自动切图
+ * 高清页面渲染 + 视觉卡片分割 + 纯文字块过滤
  */
 async function extractCardsByVisualRender(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   page: any,
   textBlocks: TextBlock[]
-): Promise<ImageBox[]> {
+): Promise<CandidateBox[]> {
   const scale = 2.0;
   const viewport = page.getViewport({ scale });
   const canvas = document.createElement("canvas");
@@ -246,8 +392,8 @@ async function extractCardsByVisualRender(
   const { width, height } = canvas;
   const imgData = ctx.getImageData(0, 0, width, height).data;
 
-  const topMargin = Math.floor(height * 0.04);
-  const bottomMargin = Math.floor(height * 0.96);
+  const topMargin = Math.floor(height * 0.035);
+  const bottomMargin = Math.floor(height * 0.965);
   const rowHasInk = new Uint8Array(height);
 
   for (let y = topMargin; y < bottomMargin; y++) {
@@ -267,7 +413,7 @@ async function extractCardsByVisualRender(
   let inBand = false;
   let startY = 0;
   let gapCount = 0;
-  const maxRowGap = Math.floor(height * 0.018);
+  const maxRowGap = Math.floor(height * 0.015);
 
   for (let y = topMargin; y < bottomMargin; y++) {
     if (rowHasInk[y]) {
@@ -280,7 +426,7 @@ async function extractCardsByVisualRender(
       gapCount++;
       if (gapCount > maxRowGap) {
         const endY = y - gapCount;
-        if (endY - startY > height * 0.05) {
+        if (endY - startY > height * 0.03) {
           rowBands.push({ y1: startY, y2: endY });
         }
         inBand = false;
@@ -288,11 +434,11 @@ async function extractCardsByVisualRender(
       }
     }
   }
-  if (inBand && bottomMargin - startY > height * 0.05) {
+  if (inBand && bottomMargin - startY > height * 0.03) {
     rowBands.push({ y1: startY, y2: bottomMargin });
   }
 
-  const results: ImageBox[] = [];
+  const candidates: CandidateBox[] = [];
 
   for (const band of rowBands) {
     const colHasInk = new Uint8Array(width);
@@ -345,7 +491,7 @@ async function extractCardsByVisualRender(
       const boxW = col.x2 - col.x1;
       const boxH = band.y2 - band.y1;
       if (boxW > width * 0.88 && boxH > height * 0.85) continue;
-      if (boxH < height * 0.05) continue;
+      if (boxH < height * 0.03) continue;
 
       const boxTexts = textBlocks.filter((t) => {
         const tx = t.x * scale;
@@ -353,46 +499,63 @@ async function extractCardsByVisualRender(
         return tx >= col.x1 - 20 && tx <= col.x2 + 20 && ty >= band.y1 - 10 && ty <= band.y2 + 20;
       });
 
-      const imgY1 = band.y1;
-      let imgY2 = band.y2;
-      const imgX1 = col.x1;
-      const imgX2 = col.x2;
+      const subCanvas = document.createElement("canvas");
+      subCanvas.width = boxW;
+      subCanvas.height = boxH;
+      const subCtx = subCanvas.getContext("2d");
+      if (!subCtx) continue;
 
-      if (boxTexts.length > 0) {
-        const midY = band.y1 + boxH * 0.45;
-        const bottomTexts = boxTexts.filter((t) => t.y * scale > midY);
-        if (bottomTexts.length > 0) {
-          const minTextY = Math.min(...bottomTexts.map((t) => t.y * scale - t.height * scale));
-          if (minTextY - imgY1 > height * 0.04) {
-            imgY2 = Math.floor(minTextY - 4);
+      subCtx.drawImage(canvas, col.x1, band.y1, boxW, boxH, 0, 0, boxW, boxH);
+
+      const boxAreaPdf = (boxW / scale) * (boxH / scale);
+      const isEyewear = detectIfEyewearPhoto(subCanvas, boxTexts, boxAreaPdf);
+
+      if (isEyewear) {
+        // 如果图片与文字连在同一个大框里，先切掉下半截文字区，再洗掉旧截图脏边
+        let imgH = boxH;
+        if (boxTexts.length > 0) {
+          const midY = band.y1 + boxH * 0.45;
+          const bottomTexts = boxTexts.filter((t) => t.y * scale > midY);
+          if (bottomTexts.length > 0) {
+            const minTextY = Math.min(...bottomTexts.map((t) => t.y * scale - t.height * scale));
+            if (minTextY - band.y1 > height * 0.04) {
+              imgH = Math.floor(minTextY - band.y1 - 4);
+            }
           }
         }
-      }
 
-      const cropW = imgX2 - imgX1;
-      const cropH = imgY2 - imgY1;
-      if (cropW < width * 0.12 || cropH < height * 0.04 || cropW < cropH * 0.85) {
-        continue;
-      }
-
-      const subCanvas = document.createElement("canvas");
-      subCanvas.width = cropW;
-      subCanvas.height = cropH;
-      const subCtx = subCanvas.getContext("2d");
-      if (subCtx) {
-        subCtx.drawImage(canvas, imgX1, imgY1, cropW, cropH, 0, 0, cropW, cropH);
-        const trimmed = trimAndPadCanvas(subCanvas);
-        const blob = await canvasToBlob(trimmed, 0.9);
-        results.push({
+        const photoCanvas = document.createElement("canvas");
+        photoCanvas.width = boxW;
+        photoCanvas.height = imgH;
+        const photoCtx = photoCanvas.getContext("2d");
+        if (photoCtx) {
+          photoCtx.drawImage(subCanvas, 0, 0, boxW, imgH, 0, 0, boxW, imgH);
+          const cleaned = cleanAndTrimEyewearCanvas(photoCanvas);
+          const blob = await canvasToBlob(cleaned, 0.9);
+          candidates.push({
+            x: col.x1 / scale,
+            y: band.y1 / scale,
+            width: boxW / scale,
+            height: boxH / scale,
+            isEyewear: true,
+            blob,
+          });
+          cleaned.width = 0;
+          cleaned.height = 0;
+        }
+        photoCanvas.width = 0;
+        photoCanvas.height = 0;
+      } else {
+        // 标记为文字标签块（用于辅助上方眼镜配对型号/价格，但不生成为图片记录）
+        candidates.push({
           x: col.x1 / scale,
           y: band.y1 / scale,
           width: boxW / scale,
           height: boxH / scale,
-          blob,
+          isEyewear: false,
         });
-        trimmed.width = 0;
-        trimmed.height = 0;
       }
+
       subCanvas.width = 0;
       subCanvas.height = 0;
     }
@@ -401,11 +564,11 @@ async function extractCardsByVisualRender(
   canvas.width = 0;
   canvas.height = 0;
 
-  return results;
+  return candidates;
 }
 
 /**
- * 解析 PDF 画册（无 28 页上限，支持 300+ 款流式提取与进度回调）
+ * 解析 PDF 画册（仅保留眼镜架本体图片，自动合并下方文字参数并过滤纯文字卡片）
  */
 export async function parseCatalogPdf(
   file: File,
@@ -446,14 +609,32 @@ export async function parseCatalogPdf(
       });
     }
 
-    const cardImages = await extractCardsByVisualRender(page, textBlocks);
+    const allBoxes = await extractCardsByVisualRender(page, textBlocks);
+    const eyewearBoxes = allBoxes.filter((b) => b.isEyewear && b.blob);
 
-    for (let i = 0; i < cardImages.length; i++) {
-      const box = cardImages[i];
+    // 按从上到下、从左到右排序眼镜架图片
+    eyewearBoxes.sort((a, b) => (Math.abs(a.y - b.y) < 25 ? a.x - b.x : a.y - b.y));
+
+    for (let i = 0; i < eyewearBoxes.length; i++) {
+      const box = eyewearBoxes[i];
+      const boxCenterX = box.x + box.width / 2;
+
+      // 找到同一列中位于当前眼镜正下方的下一副眼镜 Y 坐标，作为文字搜索下界
+      const nextEyewearBelow = eyewearBoxes.find(
+        (other) =>
+          other !== box &&
+          other.y > box.y + box.height * 0.5 &&
+          Math.abs(other.x + other.width / 2 - boxCenterX) < box.width * 0.65
+      );
+      const maxSearchY = nextEyewearBelow
+        ? nextEyewearBelow.y - 6
+        : box.y + box.height + 160;
+
+      // 收集本卡片内部及正下方文字标签区域内的全部文本
       const matchedTexts = textBlocks
         .filter((t) => {
-          const inX = t.x >= box.x - 25 && t.x <= box.x + box.width + 25;
-          const inY = t.y >= box.y - 15 && t.y <= box.y + box.height + 55;
+          const inX = t.x >= box.x - 30 && t.x <= box.x + box.width + 30;
+          const inY = t.y >= box.y - 12 && t.y <= maxSearchY;
           return inX && inY;
         })
         .sort((a, b) => (Math.abs(a.y - b.y) < 6 ? a.x - b.x : a.y - b.y))
@@ -461,10 +642,10 @@ export async function parseCatalogPdf(
 
       const meta = extractMetadataFromTexts(matchedTexts);
       const modelNum = meta.model_number || `ITEM-${allItems.length + 1}`;
-      const imageFile = new File([box.blob], `${modelNum}.jpg`, {
+      const imageFile = new File([box.blob!], `${modelNum}.jpg`, {
         type: "image/jpeg",
       });
-      const previewUrl = URL.createObjectURL(box.blob);
+      const previewUrl = URL.createObjectURL(box.blob!);
 
       allItems.push({
         tempId: `pdf-p${pageNum}-${i}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
