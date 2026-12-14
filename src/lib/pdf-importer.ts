@@ -1,11 +1,9 @@
-import { compressAndUploadFrame } from "./eyewear-utils";
+// src/lib/pdf-importer.ts
+import { supabase } from "@/lib/supabase";
 
 export interface ParsedPdfFrameItem {
   tempId: string;
   selected: boolean;
-  pageNumber: number;
-  previewUrl: string;
-  imageFile: File;
   model_number: string;
   brand: string | null;
   color_code: string | null;
@@ -16,174 +14,204 @@ export interface ParsedPdfFrameItem {
   material: string | null;
   wholesale_price: number | null;
   retail_price: number | null;
-  rawText: string;
+  imageFile: File;
+  previewUrl: string;
+  pageNumber: number;
 }
 
-interface ExtractedImageBox {
-  objId: string;
-  cx: number;
-  cy: number;
-  w: number;
-  h: number;
-}
-
-interface TextToken {
+interface TextBlock {
   str: string;
   x: number;
   y: number;
+  width: number;
+  height: number;
 }
 
-function multiplyMatrices(m1: number[], m2: number[]): number[] {
-  return [
-    m1[0] * m2[0] + m1[2] * m2[1],
-    m1[1] * m2[0] + m1[3] * m2[1],
-    m1[0] * m2[2] + m1[2] * m2[3],
-    m1[1] * m2[2] + m1[3] * m2[3],
-    m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
-    m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
-  ];
+interface ImageBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  blob: Blob;
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function pdfImageObjToBlob(imgObj: any): Promise<{ blob: Blob; width: number; height: number } | null> {
-  if (!imgObj) return null;
+/**
+ * 清理图片四周多余纯白留白，保留均匀白边
+ */
+function trimAndPadCanvas(sourceCanvas: HTMLCanvasElement): HTMLCanvasElement {
+  const ctx = sourceCanvas.getContext("2d");
+  if (!ctx) return sourceCanvas;
 
-  const width = imgObj.width || imgObj.bitmap?.width || 0;
-  const height = imgObj.height || imgObj.bitmap?.height || 0;
-  if (width < 80 || height < 40) return null;
+  const { width, height } = sourceCanvas;
+  const imgData = ctx.getImageData(0, 0, width, height).data;
 
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return null;
+  let minX = width;
+  let minY = height;
+  let maxX = 0;
+  let maxY = 0;
+  let hasContent = false;
 
-  ctx.fillStyle = "#FFFFFF";
-  ctx.fillRect(0, 0, width, height);
-
-  if (imgObj.bitmap && typeof ImageBitmap !== "undefined" && imgObj.bitmap instanceof ImageBitmap) {
-    ctx.drawImage(imgObj.bitmap, 0, 0);
-  } else if (typeof ImageBitmap !== "undefined" && imgObj instanceof ImageBitmap) {
-    ctx.drawImage(imgObj, 0, 0);
-  } else if (
-    (typeof HTMLImageElement !== "undefined" && imgObj instanceof HTMLImageElement) ||
-    (typeof HTMLCanvasElement !== "undefined" && imgObj instanceof HTMLCanvasElement)
-  ) {
-    ctx.drawImage(imgObj, 0, 0);
-  } else if (imgObj.data) {
-    const src = imgObj.data as Uint8ClampedArray | Uint8Array;
-    const rgba = new Uint8ClampedArray(width * height * 4);
-    const totalPixels = width * height;
-
-    if (src.length === totalPixels * 4) {
-      rgba.set(src);
-    } else if (src.length === totalPixels * 3) {
-      for (let i = 0, j = 0; i < src.length; i += 3, j += 4) {
-        rgba[j] = src[i];
-        rgba[j + 1] = src[i + 1];
-        rgba[j + 2] = src[i + 2];
-        rgba[j + 3] = 255;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = (y * width + x) * 4;
+      const r = imgData[idx];
+      const g = imgData[idx + 1];
+      const b = imgData[idx + 2];
+      const a = imgData[idx + 3];
+      if (a > 20 && (r < 245 || g < 245 || b < 245)) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        hasContent = true;
       }
-    } else if (src.length === totalPixels) {
-      for (let i = 0, j = 0; i < src.length; i++, j += 4) {
-        rgba[j] = src[i];
-        rgba[j + 1] = src[i];
-        rgba[j + 2] = src[i];
-        rgba[j + 3] = 255;
-      }
-    } else {
-      return null;
     }
-
-    const imageData = new ImageData(rgba, width, height);
-    ctx.putImageData(imageData, 0, 0);
-  } else {
-    return null;
   }
 
-  const blob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob((b) => resolve(b), "image/jpeg", 0.92)
-  );
-  if (!blob) return null;
-  return { blob, width, height };
+  if (!hasContent || maxX <= minX || maxY <= minY) {
+    return sourceCanvas;
+  }
+
+  const contentW = maxX - minX + 1;
+  const contentH = maxY - minY + 1;
+  const padX = Math.round(contentW * 0.06);
+  const padY = Math.round(contentH * 0.08);
+
+  const outW = contentW + padX * 2;
+  const outH = contentH + padY * 2;
+
+  const outCanvas = document.createElement("canvas");
+  outCanvas.width = outW;
+  outCanvas.height = outH;
+  const outCtx = outCanvas.getContext("2d");
+  if (outCtx) {
+    outCtx.fillStyle = "#ffffff";
+    outCtx.fillRect(0, 0, outW, outH);
+    outCtx.drawImage(
+      sourceCanvas,
+      minX,
+      minY,
+      contentW,
+      contentH,
+      padX,
+      padY,
+      contentW,
+      contentH
+    );
+  }
+  return outCanvas;
 }
 
-function parseCardTextBlock(lines: string[], fallbackIndex: number) {
-  const joined = lines.join(" ").replace(/\s+/g, " ").trim();
+/**
+ * 将 Canvas 转为高质量 JPEG Blob
+ */
+function canvasToBlob(canvas: HTMLCanvasElement, quality = 0.9): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error("Canvas 转换图片失败"));
+      },
+      "image/jpeg",
+      quality
+    );
+  });
+}
 
-  // 1. 尺寸：52□18-140 / 54-16-145
+/**
+ * 从文本块集合中正则提取型号、尺寸数字拆解、色号/色名、品牌、材质、价格
+ */
+function extractMetadataFromTexts(texts: string[]): {
+  model_number: string;
+  brand: string | null;
+  color_code: string | null;
+  color_name: string | null;
+  lens_width: number | null;
+  bridge_width: number | null;
+  temple_length: number | null;
+  material: string | null;
+  wholesale_price: number | null;
+  retail_price: number | null;
+} {
+  const joined = texts.join("  ");
+
+  // 1. 提取并拆分尺寸为数字 (如 54-16-145 或 52□18-140)
   let lens_width: number | null = null;
   let bridge_width: number | null = null;
   let temple_length: number | null = null;
-  const dimMatch = joined.match(/(\d{2})\s*[□口\-\/]\s*(\d{2})\s*[-–—\/]\s*(\d{3})/);
-  if (dimMatch) {
-    lens_width = Number(dimMatch[1]);
-    bridge_width = Number(dimMatch[2]);
-    temple_length = Number(dimMatch[3]);
+  const sizeMatch = joined.match(/\b(\d{2})\s*[-□口]\s*(\d{2})\s*[-]\s*(\d{3})\b/);
+  if (sizeMatch) {
+    lens_width = parseInt(sizeMatch[1], 10);
+    bridge_width = parseInt(sizeMatch[2], 10);
+    temple_length = parseInt(sizeMatch[3], 10);
   }
 
-  // 2. 批发价 & 零售价
-  let wholesale_price: number | null = null;
+  // 2. 提取价格
   let retail_price: number | null = null;
+  let wholesale_price: number | null = null;
 
-  const wholesaleMatch = joined.match(/批发价\s*[:：]?\s*[¥￥]?\s*([\d,]+(?:\.\d+)?)/);
+  const wholesaleMatch = joined.match(/(?:批发|供货|拿货)[价：:\s]*[¥￥]?\s*([0-9,]+(?:\.\d+)?)/i);
   if (wholesaleMatch) {
-    wholesale_price = Number(wholesaleMatch[1].replace(/,/g, ""));
+    wholesale_price = Math.round(parseFloat(wholesaleMatch[1].replace(/,/g, "")));
   }
 
-  const retailMatch = joined.match(/(?:建议)?零售价\s*[:：]?\s*[¥￥]?\s*([\d,]+(?:\.\d+)?)/);
+  const retailMatch = joined.match(/(?:零售|标价|指导|RMB|￥|¥)[价：:\s]*[¥￥]?\s*([0-9,]+(?:\.\d+)?)/i);
   if (retailMatch) {
-    retail_price = Number(retailMatch[1].replace(/,/g, ""));
-  } else if (!wholesaleMatch) {
-    const fallbackPrice = joined.match(/[¥￥]\s*([\d,]+(?:\.\d+)?)/);
-    if (fallbackPrice) {
-      retail_price = Number(fallbackPrice[1].replace(/,/g, ""));
+    retail_price = Math.round(parseFloat(retailMatch[1].replace(/,/g, "")));
+  } else {
+    const cleaned = joined.replace(/\b\d{2}\s*[-□口]\s*\d{2}\s*[-]\s*\d{3}\b/g, "");
+    const numMatch = cleaned.match(/[¥￥]\s*([0-9,]+)/);
+    if (numMatch) {
+      retail_price = Math.round(parseFloat(numMatch[1].replace(/,/g, "")));
     }
   }
 
-  // 3. 型号：通常位于卡片第一行或包含字母+数字（排除尺寸与价格）
-  let model_number = `PDF-${fallbackIndex}`;
-  for (const line of lines) {
-    const cleanLine = line.trim();
-    if (!cleanLine || /批发价|零售价|¥|￥|□/.test(cleanLine)) continue;
-    const mMatch = cleanLine.match(/\b([A-Z]{1,5}[-]?\d{2,5}[A-Z0-9-]*)\b/i);
-    if (mMatch) {
-      model_number = mMatch[1];
-      break;
-    }
-  }
-  if (model_number.startsWith("PDF-") && lines[0]) {
-    const firstToken = lines[0].trim().split(/\s+/)[0];
-    if (firstToken && firstToken.length <= 24) {
-      model_number = firstToken;
-    }
-  }
-
-  // 4. 色号 & 颜色名称
+  // 3. 提取色号与颜色名称
   let color_code: string | null = null;
   let color_name: string | null = null;
-  const colorCodeMatch = joined.match(/\b(C\d{1,3}|Col\.?\d{1,3}|BK|BR|GR|GD|SV|BL)\b/i);
-  if (colorCodeMatch) {
-    color_code = colorCodeMatch[1].toUpperCase();
+  const cCodeMatch = joined.match(/\b(C\d{1,3}|COL\.?\d{1,3})\b/i);
+  if (cCodeMatch) {
+    color_code = cCodeMatch[1].toUpperCase();
+  }
+  const colorLabelMatch = joined.match(/(?:色号|颜色|COLOR)[：:\s]*([^\s/|]+(?:\s+[^\s/|]+)?)/i);
+  if (colorLabelMatch) {
+    color_name = colorLabelMatch[1].trim();
   }
 
-  const knownColor = joined.match(
-    /(亮黑|枪灰|玳瑁色?|深蓝|金色|银色|粉色|酒红色|绿色|棕色|渐变色|蓝灰渐变|グレーグラデーション|ブラック|ブラウン|デミ)/
-  );
-  if (knownColor) {
-    color_name = knownColor[1];
-  }
-
-  // 5. 材质
+  // 4. 提取材质
   let material: string | null = null;
-  const matMatch = joined.match(/(纯钛|β钛|钛金属|板材\+钛|板材|赛璐珞|金属合金|TR90|不锈钢)(?:\s*\([^)]+\))?/);
+  const matMatch = joined.match(/(纯钛|β钛|钛合金|板材|醋酸纤维|TR90|金属|合金|Titanium|Acetate)/i);
   if (matMatch) {
-    material = matMatch[0];
+    material = matMatch[1];
+  }
+
+  // 5. 提取品牌
+  let brand: string | null = null;
+  const brandMatch = joined.match(/(Line\s*Art|CHARMANT|MENS\s*MARK|Reego|EYEVAN|999\.9|MASUNAGA|BCPC|JAPONISM)/i);
+  if (brandMatch) {
+    brand = brandMatch[1];
+  }
+
+  // 6. 提取型号
+  let model_number = "";
+  const modelLabelMatch = joined.match(/(?:型号|款号|NO\.?|MODEL)[：:\s]*([A-Za-z0-9-_]{3,20})/i);
+  if (modelLabelMatch) {
+    model_number = modelLabelMatch[1].trim();
+  } else {
+    const candidates = joined.match(/\b[A-Za-z]{1,6}[-_]?[0-9]{2,6}[A-Za-z0-9-_]*\b/g) || [];
+    const validModel = candidates.find(
+      (c) =>
+        !/^C\d{1,3}$/i.test(c) &&
+        !/^TR90$/i.test(c) &&
+        !/^RMB$/i.test(c) &&
+        c.length >= 4
+    );
+    if (validModel) model_number = validModel;
   }
 
   return {
     model_number,
-    brand: null as string | null,
+    brand,
     color_code,
     color_name,
     lens_width,
@@ -192,203 +220,300 @@ function parseCardTextBlock(lines: string[], fallbackIndex: number) {
     material,
     wholesale_price,
     retail_price,
-    rawText: joined,
   };
 }
 
 /**
- * 解析旧版 PDF 画册，提取内嵌眼镜图片与网格文字参数
+ * 高清页面渲染 + 视觉网格自动切图
  */
-export async function parseCatalogPdf(
-  file: File,
-  onProgress?: (text: string) => void
-): Promise<ParsedPdfFrameItem[]> {
-  onProgress?.("正在加载 PDF 解析引擎...");
-  const pdfjsLib = await import("pdfjs-dist");
-  pdfjsLib.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
+async function extractCardsByVisualRender(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  page: any,
+  textBlocks: TextBlock[]
+): Promise<ImageBox[]> {
+  const scale = 2.0;
+  const viewport = page.getViewport({ scale });
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.floor(viewport.width);
+  canvas.height = Math.floor(viewport.height);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return [];
 
-  const arrayBuffer = await file.arrayBuffer();
-  const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
-  const pdfDoc = await loadingTask.promise;
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  await page.render({ canvasContext: ctx, viewport }).promise;
 
-  const results: ParsedPdfFrameItem[] = [];
-  let itemCounter = 1;
+  const { width, height } = canvas;
+  const imgData = ctx.getImageData(0, 0, width, height).data;
 
-  for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
-    onProgress?.(`正在解析第 ${pageNum} / ${pdfDoc.numPages} 页...`);
-    const page = await pdfDoc.getPage(pageNum);
-    const viewport = page.getViewport({ scale: 1 });
-    const pageWidth = viewport.width;
-    const pageHeight = viewport.height;
+  const topMargin = Math.floor(height * 0.04);
+  const bottomMargin = Math.floor(height * 0.96);
+  const rowHasInk = new Uint8Array(height);
 
-    // 触发轻量离屏渲染以确保 page.objs 中的图片资源完全解码
-    const renderViewport = page.getViewport({ scale: 0.4 });
-    const dummyCanvas = document.createElement("canvas");
-    dummyCanvas.width = Math.max(1, Math.floor(renderViewport.width));
-    dummyCanvas.height = Math.max(1, Math.floor(renderViewport.height));
-    const dummyCtx = dummyCanvas.getContext("2d");
-    if (dummyCtx) {
-      await page.render({
-        canvasContext: dummyCtx,
-        viewport: renderViewport,
-        canvas: dummyCanvas,
-      }).promise;
-    }
-
-    const opList = await page.getOperatorList();
-    const OPS = pdfjsLib.OPS;
-
-    let ctm = [1, 0, 0, 1, 0, 0];
-    const ctmStack: number[][] = [];
-    const imageBoxes: ExtractedImageBox[] = [];
-    const seenObjIds = new Set<string>();
-
-    for (let i = 0; i < opList.fnArray.length; i++) {
-      const fn = opList.fnArray[i];
-      const args = opList.argsArray[i];
-
-      if (fn === OPS.save) {
-        ctmStack.push([...ctm]);
-      } else if (fn === OPS.restore) {
-        ctm = ctmStack.pop() || [1, 0, 0, 1, 0, 0];
-      } else if (fn === OPS.transform && Array.isArray(args)) {
-        ctm = multiplyMatrices(ctm, args as number[]);
-      } else if (
-        fn === OPS.paintImageXObject ||
-        fn === OPS.paintImageXObjectRepeat
-      ) {
-        const objId = String(args?.[0] ?? "");
-        const w = Math.abs(ctm[0]);
-        const h = Math.abs(ctm[3]);
-        const x = ctm[0] >= 0 ? ctm[4] : ctm[4] + ctm[0];
-        const y = ctm[3] >= 0 ? ctm[5] : ctm[5] + ctm[3];
-
-        // 过滤极小图标，且去重同页同 objId
-        if (objId && w > 45 && h > 25 && !seenObjIds.has(`${objId}-${Math.round(x)}-${Math.round(y)}`)) {
-          seenObjIds.add(`${objId}-${Math.round(x)}-${Math.round(y)}`);
-          imageBoxes.push({
-            objId,
-            cx: x + w / 2,
-            cy: y + h / 2,
-            w,
-            h,
-          });
-        }
+  for (let y = topMargin; y < bottomMargin; y++) {
+    let darkPixels = 0;
+    for (let x = Math.floor(width * 0.04); x < Math.floor(width * 0.96); x += 2) {
+      const idx = (y * width + x) * 4;
+      if (imgData[idx] < 240 || imgData[idx + 1] < 240 || imgData[idx + 2] < 240) {
+        darkPixels++;
       }
     }
-
-    if (imageBoxes.length === 0) continue;
-
-    // 获取本页文字及其坐标
-    const textContent = await page.getTextContent();
-    const tokens: TextToken[] = [];
-    for (const item of textContent.items) {
-      if ("str" in item && item.str.trim()) {
-        const tx = item.transform[4];
-        const ty = item.transform[5];
-        // 排除最顶部页眉与最底部页脚
-        if (ty < pageHeight * 0.94 && ty > pageHeight * 0.04) {
-          tokens.push({ str: item.str, x: tx, y: ty });
-        }
-      }
+    if (darkPixels > 4) {
+      rowHasInk[y] = 1;
     }
-
-    // 按左/右列分组，每列内按从上到下（Y 降序）排序
-    const midX = pageWidth / 2;
-    const leftCol = imageBoxes.filter((b) => b.cx < midX).sort((a, b) => b.cy - a.cy);
-    const rightCol = imageBoxes.filter((b) => b.cx >= midX).sort((a, b) => b.cy - a.cy);
-
-    const processColumn = async (colBoxes: ExtractedImageBox[], isLeft: boolean) => {
-      for (let idx = 0; idx < colBoxes.length; idx++) {
-        const box = colBoxes[idx];
-        const upperLimit =
-          idx === 0 ? pageHeight * 0.94 : (colBoxes[idx - 1].cy + box.cy) / 2;
-        const lowerLimit =
-          idx === colBoxes.length - 1 ? pageHeight * 0.04 : (box.cy + colBoxes[idx + 1].cy) / 2;
-
-        // 提取图像对象
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const imgObj = await new Promise<any>((resolve) => {
-          const timeout = setTimeout(() => resolve(null), 1500);
-          try {
-            if (page.objs.has(box.objId)) {
-              clearTimeout(timeout);
-              resolve(page.objs.get(box.objId));
-            } else {
-              page.objs.get(box.objId, (obj: unknown) => {
-                clearTimeout(timeout);
-                resolve(obj);
-              });
-            }
-          } catch {
-            clearTimeout(timeout);
-            resolve(null);
-          }
-        });
-
-        const converted = await pdfImageObjToBlob(imgObj);
-        if (!converted) continue;
-
-        // 匹配同列、同卡片 Y 区间内的文字
-        const cardTokens = tokens
-          .filter(
-            (t) =>
-              (isLeft ? t.x < midX : t.x >= midX) &&
-              t.y <= upperLimit &&
-              t.y >= lowerLimit
-          )
-          .sort((a, b) => {
-            if (Math.abs(b.y - a.y) > 4) return b.y - a.y;
-            return a.x - b.x;
-          });
-
-        // 按 Y 聚合为行
-        const lines: string[] = [];
-        let currentLineY: number | null = null;
-        let currentLineTokens: string[] = [];
-        for (const t of cardTokens) {
-          if (currentLineY === null || Math.abs(currentLineY - t.y) <= 5) {
-            currentLineY = currentLineY ?? t.y;
-            currentLineTokens.push(t.str);
-          } else {
-            lines.push(currentLineTokens.join(" "));
-            currentLineY = t.y;
-            currentLineTokens = [t.str];
-          }
-        }
-        if (currentLineTokens.length > 0) {
-          lines.push(currentLineTokens.join(" "));
-        }
-
-        const parsed = parseCardTextBlock(lines, itemCounter);
-        const imageFile = new File(
-          [converted.blob],
-          `${parsed.model_number || "pdf-frame"}-p${pageNum}-${itemCounter}.jpg`,
-          { type: "image/jpeg" }
-        );
-
-        results.push({
-          tempId: `pdf-${pageNum}-${itemCounter}-${Math.random().toString(36).slice(2, 6)}`,
-          selected: true,
-          pageNumber: pageNum,
-          previewUrl: URL.createObjectURL(converted.blob),
-          imageFile,
-          ...parsed,
-        });
-        itemCounter++;
-      }
-    };
-
-    await processColumn(leftCol, true);
-    await processColumn(rightCol, false);
   }
+
+  const rowBands: Array<{ y1: number; y2: number }> = [];
+  let inBand = false;
+  let startY = 0;
+  let gapCount = 0;
+  const maxRowGap = Math.floor(height * 0.018);
+
+  for (let y = topMargin; y < bottomMargin; y++) {
+    if (rowHasInk[y]) {
+      if (!inBand) {
+        inBand = true;
+        startY = y;
+      }
+      gapCount = 0;
+    } else if (inBand) {
+      gapCount++;
+      if (gapCount > maxRowGap) {
+        const endY = y - gapCount;
+        if (endY - startY > height * 0.05) {
+          rowBands.push({ y1: startY, y2: endY });
+        }
+        inBand = false;
+        gapCount = 0;
+      }
+    }
+  }
+  if (inBand && bottomMargin - startY > height * 0.05) {
+    rowBands.push({ y1: startY, y2: bottomMargin });
+  }
+
+  const results: ImageBox[] = [];
+
+  for (const band of rowBands) {
+    const colHasInk = new Uint8Array(width);
+    const leftMargin = Math.floor(width * 0.03);
+    const rightMargin = Math.floor(width * 0.97);
+
+    for (let x = leftMargin; x < rightMargin; x++) {
+      let darkPixels = 0;
+      for (let y = band.y1; y <= band.y2; y += 2) {
+        const idx = (y * width + x) * 4;
+        if (imgData[idx] < 240 || imgData[idx + 1] < 240 || imgData[idx + 2] < 240) {
+          darkPixels++;
+        }
+      }
+      if (darkPixels > 2) {
+        colHasInk[x] = 1;
+      }
+    }
+
+    const colBoxes: Array<{ x1: number; x2: number }> = [];
+    let inCol = false;
+    let startX = 0;
+    let colGap = 0;
+    const maxColGap = Math.floor(width * 0.025);
+
+    for (let x = leftMargin; x < rightMargin; x++) {
+      if (colHasInk[x]) {
+        if (!inCol) {
+          inCol = true;
+          startX = x;
+        }
+        colGap = 0;
+      } else if (inCol) {
+        colGap++;
+        if (colGap > maxColGap) {
+          const endX = x - colGap;
+          if (endX - startX > width * 0.12) {
+            colBoxes.push({ x1: startX, x2: endX });
+          }
+          inCol = false;
+          colGap = 0;
+        }
+      }
+    }
+    if (inCol && rightMargin - startX > width * 0.12) {
+      colBoxes.push({ x1: startX, x2: rightMargin });
+    }
+
+    for (const col of colBoxes) {
+      const boxW = col.x2 - col.x1;
+      const boxH = band.y2 - band.y1;
+      if (boxW > width * 0.88 && boxH > height * 0.85) continue;
+      if (boxH < height * 0.05) continue;
+
+      const boxTexts = textBlocks.filter((t) => {
+        const tx = t.x * scale;
+        const ty = t.y * scale;
+        return tx >= col.x1 - 20 && tx <= col.x2 + 20 && ty >= band.y1 - 10 && ty <= band.y2 + 20;
+      });
+
+      const imgY1 = band.y1;
+      let imgY2 = band.y2;
+      const imgX1 = col.x1;
+      const imgX2 = col.x2;
+
+      if (boxTexts.length > 0) {
+        const midY = band.y1 + boxH * 0.45;
+        const bottomTexts = boxTexts.filter((t) => t.y * scale > midY);
+        if (bottomTexts.length > 0) {
+          const minTextY = Math.min(...bottomTexts.map((t) => t.y * scale - t.height * scale));
+          if (minTextY - imgY1 > height * 0.04) {
+            imgY2 = Math.floor(minTextY - 4);
+          }
+        }
+      }
+
+      const cropW = imgX2 - imgX1;
+      const cropH = imgY2 - imgY1;
+      if (cropW < width * 0.12 || cropH < height * 0.04 || cropW < cropH * 0.85) {
+        continue;
+      }
+
+      const subCanvas = document.createElement("canvas");
+      subCanvas.width = cropW;
+      subCanvas.height = cropH;
+      const subCtx = subCanvas.getContext("2d");
+      if (subCtx) {
+        subCtx.drawImage(canvas, imgX1, imgY1, cropW, cropH, 0, 0, cropW, cropH);
+        const trimmed = trimAndPadCanvas(subCanvas);
+        const blob = await canvasToBlob(trimmed, 0.9);
+        results.push({
+          x: col.x1 / scale,
+          y: band.y1 / scale,
+          width: boxW / scale,
+          height: boxH / scale,
+          blob,
+        });
+        trimmed.width = 0;
+        trimmed.height = 0;
+      }
+      subCanvas.width = 0;
+      subCanvas.height = 0;
+    }
+  }
+
+  canvas.width = 0;
+  canvas.height = 0;
 
   return results;
 }
 
 /**
- * 上传确认导入的 PDF 解析图片到 Supabase Storage
+ * 解析 PDF 画册（无 28 页上限，支持 300+ 款流式提取与进度回调）
  */
-export async function uploadPdfFrameImage(file: File): Promise<string> {
-  return compressAndUploadFrame(file, "catalog");
+export async function parseCatalogPdf(
+  file: File,
+  onProgress?: (progressText: string) => void
+): Promise<ParsedPdfFrameItem[]> {
+  const pdfjsLib = await import("pdfjs-dist");
+  pdfjsLib.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
+
+  const arrayBuffer = await file.arrayBuffer();
+  const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
+  const pdf = await loadingTask.promise;
+
+  const totalPages = pdf.numPages;
+  const allItems: ParsedPdfFrameItem[] = [];
+
+  for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+    if (onProgress) {
+      onProgress(`正在解析第 ${pageNum} / ${totalPages} 页（已提取 ${allItems.length} 款眼镜）...`);
+    }
+
+    const page = await pdf.getPage(pageNum);
+    const viewport = page.getViewport({ scale: 1.0 });
+
+    const textContent = await page.getTextContent();
+    const textBlocks: TextBlock[] = [];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    for (const item of textContent.items as any[]) {
+      if (!item.str || !item.str.trim()) continue;
+      const tx = item.transform;
+      const x = tx[4];
+      const y = viewport.height - tx[5];
+      textBlocks.push({
+        str: item.str.trim(),
+        x,
+        y,
+        width: item.width || 40,
+        height: item.height || 12,
+      });
+    }
+
+    const cardImages = await extractCardsByVisualRender(page, textBlocks);
+
+    for (let i = 0; i < cardImages.length; i++) {
+      const box = cardImages[i];
+      const matchedTexts = textBlocks
+        .filter((t) => {
+          const inX = t.x >= box.x - 25 && t.x <= box.x + box.width + 25;
+          const inY = t.y >= box.y - 15 && t.y <= box.y + box.height + 55;
+          return inX && inY;
+        })
+        .sort((a, b) => (Math.abs(a.y - b.y) < 6 ? a.x - b.x : a.y - b.y))
+        .map((t) => t.str);
+
+      const meta = extractMetadataFromTexts(matchedTexts);
+      const modelNum = meta.model_number || `ITEM-${allItems.length + 1}`;
+      const imageFile = new File([box.blob], `${modelNum}.jpg`, {
+        type: "image/jpeg",
+      });
+      const previewUrl = URL.createObjectURL(box.blob);
+
+      allItems.push({
+        tempId: `pdf-p${pageNum}-${i}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        selected: true,
+        model_number: modelNum,
+        brand: meta.brand,
+        color_code: meta.color_code,
+        color_name: meta.color_name,
+        lens_width: meta.lens_width,
+        bridge_width: meta.bridge_width,
+        temple_length: meta.temple_length,
+        material: meta.material,
+        wholesale_price: meta.wholesale_price,
+        retail_price: meta.retail_price,
+        imageFile,
+        previewUrl,
+        pageNumber: pageNum,
+      });
+    }
+
+    page.cleanup();
+  }
+
+  return allItems;
+}
+
+export const parsePdfCatalog = parseCatalogPdf;
+
+/**
+ * 将提取出的单张眼镜图片 File/Blob 上传至 Supabase frames 存储桶并返回公开 URL
+ */
+export async function uploadPdfFrameImage(
+  fileOrBlob: File | Blob,
+  modelName = "frame"
+): Promise<string> {
+  const safeName = modelName.replace(/[^a-zA-Z0-9_-]/g, "_") || "frame";
+  const filePath = `pdf-import/${Date.now()}-${safeName}-${Math.random().toString(36).slice(2, 7)}.jpg`;
+
+  const { error: uploadError } = await supabase.storage
+    .from("frames")
+    .upload(filePath, fileOrBlob, {
+      contentType: "image/jpeg",
+      upsert: false,
+    });
+
+  if (uploadError) {
+    throw new Error(`图片上传失败: ${uploadError.message}`);
+  }
+
+  const { data } = supabase.storage.from("frames").getPublicUrl(filePath);
+  return data.publicUrl;
 }
