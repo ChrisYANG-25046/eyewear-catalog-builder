@@ -25,7 +25,13 @@ import {
   parseExcelFile,
   type ExcelFrameRow,
 } from "@/lib/eyewear-utils";
-import { processOfficialScreenshot } from "@/lib/screenshot-importer";
+import {
+  processOfficialScreenshot,
+  cropLeftProductImage,
+  trimImageByRatios,
+  loadImageFromUrl,
+  canvasToFile,
+} from "@/lib/screenshot-importer";
 
 interface FrameManagerViewProps {
   frames: EyewearFrame[];
@@ -72,6 +78,15 @@ export function FrameManagerView({
 
   const [screenshotImporting, setScreenshotImporting] = useState(false);
   const [screenshotStatus, setScreenshotStatus] = useState<string>("");
+
+  const [trimFrame, setTrimFrame] = useState<EyewearFrame | null>(null);
+  const [trimRightKeep, setTrimRightKeep] = useState(85);
+  const [trimBottomKeep, setTrimBottomKeep] = useState(85);
+  const [trimPreviewUrl, setTrimPreviewUrl] = useState<string | null>(null);
+  const [trimImgEl, setTrimImgEl] = useState<HTMLImageElement | null>(null);
+  const [trimCanvasRef, setTrimCanvasRef] = useState<HTMLCanvasElement | null>(null);
+  const [trimLoading, setTrimLoading] = useState(false);
+  const [trimSaving, setTrimSaving] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const screenshotInputRef = useRef<HTMLInputElement>(null);
@@ -228,6 +243,7 @@ export function FrameManagerView({
     const inserts: EyewearFrameInsert[] = [];
     const summaries: string[] = [];
     let failed = 0;
+    let repairedCount = 0;
 
     for (let i = 0; i < validFiles.length; i++) {
       const file = validFiles[i];
@@ -235,6 +251,10 @@ export function FrameManagerView({
         const extracted = await processOfficialScreenshot(file, (msg) => {
           setScreenshotStatus(`(${i + 1}/${validFiles.length}) ${msg}`);
         });
+
+        if (extracted.edge_repaired) {
+          repairedCount++;
+        }
 
         inserts.push({
           user_id: null,
@@ -285,9 +305,11 @@ export function FrameManagerView({
     if (inserts.length > 0) {
       setStatusBanner({
         type: failed > 0 ? "info" : "success",
-        text: `官网截图智能导入成功（${inserts.length} 款）：${summaries.join("；")}。已自动裁剪隐藏右侧文字与日元原价${
-          failed > 0 ? `；另有 ${failed} 张处理失败` : ""
-        }。`,
+        text: `官网截图智能导入成功（${inserts.length} 款）：${summaries.join("；")}。${
+          repairedCount > 0
+            ? `已自动检测并修复边缘残留（${repairedCount} 张）。`
+            : "已自动裁剪隐藏右侧文字与日元原价。"
+        }${failed > 0 ? ` 另有 ${failed} 张处理失败。` : ""}`,
       });
     } else {
       setStatusBanner({
@@ -517,6 +539,93 @@ export function FrameManagerView({
     } finally {
       setReplacingImageId(null);
       replaceTargetIdRef.current = null;
+    }
+  };
+
+  // 打开“一键修边 / 手动裁切”弹窗
+  const openTrimModal = async (frame: EyewearFrame) => {
+    if (!frame.image_url || frame.image_url.startsWith("/")) {
+      setStatusBanner({
+        type: "info",
+        text: "该记录当前使用默认占位图，请先上传真实产品图。",
+      });
+      return;
+    }
+    setTrimFrame(frame);
+    setTrimRightKeep(88);
+    setTrimBottomKeep(88);
+    setTrimPreviewUrl(null);
+    setTrimImgEl(null);
+    setTrimCanvasRef(null);
+    setTrimLoading(true);
+
+    try {
+      const img = await loadImageFromUrl(frame.image_url);
+      setTrimImgEl(img);
+      const { canvas } = trimImageByRatios(img, 88, 88);
+      setTrimCanvasRef(canvas);
+      setTrimPreviewUrl(canvas.toDataURL("image/jpeg", 0.9));
+    } catch (err) {
+      setStatusBanner({
+        type: "error",
+        text:
+          err instanceof Error
+            ? `加载图片进行修边失败：${err.message}`
+            : "加载图片进行修边失败，请确认存储桶允许跨域访问。",
+      });
+      setTrimFrame(null);
+    } finally {
+      setTrimLoading(false);
+    }
+  };
+
+  const applySmartAutoTrim = async () => {
+    if (!trimImgEl) return;
+    const { canvas, repaired } = await cropLeftProductImage(trimImgEl);
+    setTrimCanvasRef(canvas);
+    setTrimPreviewUrl(canvas.toDataURL("image/jpeg", 0.9));
+    if (repaired) {
+      setStatusBanner({
+        type: "success",
+        text: "已自动检测并修复边缘残留，请确认预览后保存。",
+      });
+    }
+  };
+
+  const handleTrimSliderChange = (nextRight: number, nextBottom: number) => {
+    setTrimRightKeep(nextRight);
+    setTrimBottomKeep(nextBottom);
+    if (!trimImgEl) return;
+    const { canvas } = trimImageByRatios(trimImgEl, nextRight, nextBottom);
+    setTrimCanvasRef(canvas);
+    setTrimPreviewUrl(canvas.toDataURL("image/jpeg", 0.9));
+  };
+
+  const handleSaveTrimmedImage = async () => {
+    if (!trimFrame || !trimCanvasRef) return;
+    setTrimSaving(true);
+    try {
+      const file = await canvasToFile(trimCanvasRef, `${trimFrame.model_number}-trimmed.jpg`);
+      const newUrl = await compressAndUploadFrame(file, "catalog");
+      const { error } = await supabase
+        .from("eyewear_frames")
+        .update({ image_url: newUrl })
+        .eq("id", trimFrame.id);
+      if (error) throw error;
+
+      setTrimFrame(null);
+      await onRefresh();
+      setStatusBanner({
+        type: "success",
+        text: `已更新 ${trimFrame.model_number} 的修边后纯净产品图。`,
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: "error",
+        text: err instanceof Error ? `保存修边图片失败：${err.message}` : "保存失败。",
+      });
+    } finally {
+      setTrimSaving(false);
     }
   };
 
@@ -1143,37 +1252,50 @@ export function FrameManagerView({
                         />
                       </td>
 
-                      {/* 保存按钮 */}
+                      {/* 操作列：保存 / 一键修边 / 大图 */}
                       <td className="py-2.5 pl-2 pr-4 text-right">
-                        {isSaving ? (
-                          <span className="inline-flex items-center gap-1 text-slate-500">
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            保存中
-                          </span>
-                        ) : isDirty ? (
-                          <button
-                            type="button"
-                            onClick={() => handleSaveRow(frame)}
-                            className="inline-flex items-center gap-1 rounded-md bg-slate-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer"
-                          >
-                            <Save className="h-3 w-3" />
-                            保存修改
-                          </button>
-                        ) : isSaved ? (
-                          <span className="inline-flex items-center gap-1 text-emerald-600 font-medium">
-                            <Check className="h-3.5 w-3.5" />
-                            已保存
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => setPreviewFrame(frame)}
-                            title="查看大图"
-                            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
-                          >
-                            <Eye className="h-3.5 w-3.5" />
-                          </button>
-                        )}
+                        <div className="inline-flex items-center justify-end gap-1">
+                          {isSaving ? (
+                            <span className="inline-flex items-center gap-1 text-slate-500">
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              保存中
+                            </span>
+                          ) : isDirty ? (
+                            <button
+                              type="button"
+                              onClick={() => handleSaveRow(frame)}
+                              className="inline-flex items-center gap-1 rounded-md bg-slate-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer"
+                            >
+                              <Save className="h-3 w-3" />
+                              保存修改
+                            </button>
+                          ) : isSaved ? (
+                            <span className="inline-flex items-center gap-1 text-emerald-600 font-medium">
+                              <Check className="h-3.5 w-3.5" />
+                              已保存
+                            </span>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openTrimModal(frame)}
+                                title="一键修边 / 手动裁切"
+                                className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50/70 px-2 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100 cursor-pointer"
+                              >
+                                <Scissors className="h-3 w-3" />
+                                修边
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setPreviewFrame(frame)}
+                                title="查看大图"
+                                className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                              >
+                                <Eye className="h-3.5 w-3.5" />
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -1223,6 +1345,18 @@ export function FrameManagerView({
               <button
                 type="button"
                 onClick={() => {
+                  const target = previewFrame;
+                  setPreviewFrame(null);
+                  openTrimModal(target);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-2 text-xs font-medium text-indigo-700 hover:bg-indigo-100 cursor-pointer"
+              >
+                <Scissors className="h-4 w-4" />
+                一键修边 / 手动裁切
+              </button>
+              <button
+                type="button"
+                onClick={() => {
                   replaceTargetIdRef.current = previewFrame.id;
                   setPreviewFrame(null);
                   replaceImageInputRef.current?.click();
@@ -1232,6 +1366,120 @@ export function FrameManagerView({
                 <ImagePlus className="h-4 w-4" />
                 替换高清产品图
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 一键修边 / 手动裁切弹窗 */}
+      {trimFrame && (
+        <div
+          className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4"
+          onClick={() => setTrimFrame(null)}
+        >
+          <div
+            className="w-full max-w-xl rounded-2xl bg-white p-6 shadow-2xl border border-slate-200 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h4 className="font-semibold text-slate-900 flex items-center gap-2">
+                  <Scissors className="h-4 w-4 text-indigo-600" />
+                  一键修边 / 手动裁切 — {trimFrame.model_number}
+                </h4>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  可点击「一键智能修边」自动去除右侧残留文字与底部缩略图，或拖动滑块手动微调
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTrimFrame(null)}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="flex h-64 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 p-3 overflow-hidden">
+              {trimLoading ? (
+                <div className="flex items-center gap-2 text-xs text-slate-500">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  正在加载原图并检测边缘...
+                </div>
+              ) : trimPreviewUrl ? (
+                <img
+                  src={trimPreviewUrl}
+                  alt="Trim Preview"
+                  className="max-h-full max-w-full object-contain bg-white shadow-xs"
+                />
+              ) : null}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-slate-50 rounded-xl p-3.5 border border-slate-200">
+              <div>
+                <div className="flex justify-between text-xs font-medium text-slate-700 mb-1">
+                  <span>右侧裁切保留宽度</span>
+                  <span className="font-mono">{trimRightKeep}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={40}
+                  max={100}
+                  value={trimRightKeep}
+                  onChange={(e) =>
+                    handleTrimSliderChange(Number(e.target.value), trimBottomKeep)
+                  }
+                  className="w-full accent-indigo-600 cursor-pointer"
+                />
+              </div>
+
+              <div>
+                <div className="flex justify-between text-xs font-medium text-slate-700 mb-1">
+                  <span>底部裁切保留高度</span>
+                  <span className="font-mono">{trimBottomKeep}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={40}
+                  max={100}
+                  value={trimBottomKeep}
+                  onChange={(e) =>
+                    handleTrimSliderChange(trimRightKeep, Number(e.target.value))
+                  }
+                  className="w-full accent-indigo-600 cursor-pointer"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+              <button
+                type="button"
+                disabled={trimLoading || !trimImgEl}
+                onClick={applySmartAutoTrim}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50 px-3.5 py-2 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 cursor-pointer"
+              >
+                <Scissors className="h-3.5 w-3.5" />
+                一键智能修边（纯白投影找边）
+              </button>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setTrimFrame(null)}
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={trimSaving || !trimCanvasRef}
+                  onClick={handleSaveTrimmedImage}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                >
+                  {trimSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  保存修边后图片
+                </button>
+              </div>
             </div>
           </div>
         </div>
