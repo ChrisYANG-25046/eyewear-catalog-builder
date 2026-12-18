@@ -3,6 +3,7 @@
 import { useState, useMemo } from "react";
 import { Printer, BookOpen, LayoutGrid, Tag, Phone, Building2, FileText } from "lucide-react";
 import type { EyewearFrame } from "@/lib/supabase";
+import CatalogOrderModal from "@/components/CatalogOrderModal";
 
 interface CatalogPreviewViewProps {
   frames: EyewearFrame[];
@@ -34,6 +35,18 @@ export function CatalogPreviewView({ frames }: CatalogPreviewViewProps) {
   const [includeCover, setIncludeCover] = useState(true);
   const [priceMode, setPriceMode] = useState<PriceMode>("both");
   const [density, setDensity] = useState<DensityMode>(6);
+
+  // 选款订货车状态
+  const [orderCart, setOrderCart] = useState<Record<string, number>>({});
+
+  const handleUpdateCartQty = (id: string, qty: number) => {
+    setOrderCart((prev) => {
+      const next = { ...prev };
+      if (qty <= 0) delete next[id];
+      else next[id] = qty;
+      return next;
+    });
+  };
 
   const pages = useMemo(() => {
     const chunks: EyewearFrame[][] = [];
@@ -222,7 +235,7 @@ export function CatalogPreviewView({ frames }: CatalogPreviewViewProps) {
       </aside>
 
       {/* 右侧 A4 纸张真实分页预览区 */}
-      <main className="print-container flex-1 bg-slate-200/70 p-4 sm:p-8 overflow-x-auto space-y-8">
+      <main className="print-container flex-1 bg-slate-200/70 p-4 sm:p-8 pb-28 overflow-x-auto space-y-8">
         {/* 封面页 */}
         {includeCover && (
           <section className="a4-page relative mx-auto flex w-[210mm] h-[297mm] flex-col justify-between bg-white p-[18mm] shadow-xl border border-slate-200/80">
@@ -338,10 +351,16 @@ export function CatalogPreviewView({ frames }: CatalogPreviewViewProps) {
                 >
                   {pageFrames.map((frame) => {
                     const dim = formatDimensions(frame);
+                    const selectedQty = orderCart[frame.id] || 0;
+
                     return (
                       <article
                         key={frame.id}
-                        className="product-card flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-3 overflow-hidden"
+                        className={`product-card relative flex flex-col justify-between rounded-xl border bg-white p-3 overflow-hidden transition-colors ${
+                          selectedQty > 0
+                            ? "border-blue-500 ring-1 ring-blue-500/40"
+                            : "border-slate-200"
+                        }`}
                       >
                         {/* 卡片顶部：型号 + 色号徽章 */}
                         <div className="flex items-start justify-between gap-2 shrink-0">
@@ -373,12 +392,45 @@ export function CatalogPreviewView({ frames }: CatalogPreviewViewProps) {
                         </div>
 
                         {/* 居中高清产品大图（object-contain，白底无裁剪） */}
-                        <div className="flex-1 min-h-0 flex items-center justify-center bg-white my-1.5 overflow-hidden">
+                        <div className="relative flex-1 min-h-0 flex items-center justify-center bg-white my-1.5 overflow-hidden">
                           <img
                             src={frame.image_url || "/placeholder-frame.svg"}
                             alt={frame.model_number}
                             className="max-h-full max-w-full object-contain"
                           />
+
+                          {/* 右下角轻量化「+ 选款 / 数量」按钮（打印 PDF 时自动隐藏） */}
+                          <div className="print:hidden no-print absolute bottom-1 right-1 z-10 flex items-center">
+                            {selectedQty === 0 ? (
+                              <button
+                                type="button"
+                                onClick={() => handleUpdateCartQty(frame.id, 1)}
+                                className="px-2.5 py-1 text-[11px] font-medium bg-white/95 hover:bg-blue-600 hover:text-white text-slate-700 border border-slate-300 rounded-full shadow-sm transition cursor-pointer"
+                              >
+                                + 选款
+                              </button>
+                            ) : (
+                              <div className="flex items-center gap-1 bg-blue-600 text-white rounded-full px-1.5 py-0.5 shadow text-[11px]">
+                                <button
+                                  type="button"
+                                  onClick={() => handleUpdateCartQty(frame.id, selectedQty - 1)}
+                                  className="w-5 h-5 flex items-center justify-center hover:bg-blue-700 rounded-full cursor-pointer"
+                                >
+                                  -
+                                </button>
+                                <span className="min-w-[16px] text-center font-semibold">
+                                  {selectedQty}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleUpdateCartQty(frame.id, selectedQty + 1)}
+                                  className="w-5 h-5 flex items-center justify-center hover:bg-blue-700 rounded-full cursor-pointer"
+                                >
+                                  +
+                                </button>
+                              </div>
+                            )}
+                          </div>
                         </div>
 
                         {/* 底部参数与价格栏 */}
@@ -434,6 +486,15 @@ export function CatalogPreviewView({ frames }: CatalogPreviewViewProps) {
           })
         )}
       </main>
+
+      {/* 底部悬浮订货车 + 订货意向单弹窗（打印 PDF 时自动隐藏） */}
+      <CatalogOrderModal
+        frames={frames}
+        cart={orderCart}
+        priceMode={priceMode === "retail" ? "retail" : "wholesale"}
+        onUpdateQty={handleUpdateCartQty}
+        onClearCart={() => setOrderCart({})}
+      />
     </div>
   );
 }
